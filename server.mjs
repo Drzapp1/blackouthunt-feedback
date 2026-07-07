@@ -149,6 +149,23 @@ const pendingStates = new Map();
 const deviceAuth = new Map();
 const sessions = new Map();
 const rateBuckets = new Map();
+
+// A leaked bearer token must not stay valid forever, and neither `sessions` nor
+// `deviceAuth` was ever pruned — unbounded growth on a long-running classroom server.
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DEVICE_AUTH_TTL_MS = 60 * 60 * 1000; // 1 hour — login-flow state is short-lived
+
+// Prune expired sessions + stale device-auth entries. Called opportunistically on
+// each successful login (infrequent), mirroring the rateBuckets sweep.
+function sweepExpiredAuth() {
+  const now = Date.now();
+  for (const [token, s] of sessions) {
+    if (now - (s?.createdAt || 0) >= SESSION_TTL_MS) sessions.delete(token);
+  }
+  for (const [device, d] of deviceAuth) {
+    if (now - (d?.at || 0) >= DEVICE_AUTH_TTL_MS) deviceAuth.delete(device);
+  }
+}
 let players = {};
 let stateSecret = "";
 let adminToken = "";
@@ -297,6 +314,34 @@ function clampInt(value, min, max, fallback) {
     return fallback;
   }
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+// Bound a client-supplied progress object: cap key count / key + string length /
+// numeric range / nesting depth, coercing values to safe primitives. Stops an
+// authenticated client from persisting huge, deeply-nested, or malformed payloads
+// into players.json (every other ingest route is bounded the same way).
+function sanitizeProgress(raw, depth = 0) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const clampNum = (n) => (Number.isFinite(n) ? Math.max(-1e12, Math.min(1e12, n)) : 0);
+  const out = {};
+  let keys = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (keys >= 200) break;
+    const key = cleanText(k, 64);
+    if (!key) continue;
+    if (typeof v === "number") out[key] = clampNum(v);
+    else if (typeof v === "boolean") out[key] = v;
+    else if (typeof v === "string") out[key] = cleanText(v, 512);
+    else if (Array.isArray(v)) {
+      out[key] = v.slice(0, 100).map((e) => (typeof e === "number" ? clampNum(e) : cleanText(e, 256)));
+    } else if (v && typeof v === "object" && depth < 2) {
+      out[key] = sanitizeProgress(v, depth + 1);
+    } else {
+      continue; // drop null/undefined/function/other
+    }
+    keys += 1;
+  }
+  return out;
 }
 
 function clientIp(req) {
@@ -646,8 +691,14 @@ function authPlayer(req) {
     return null;
   }
 
-  const playerId = sessions.get(match[1]);
-  return playerId ? players[playerId] : null;
+  const session = sessions.get(match[1]);
+  if (!session) return null;
+  // Expire a stale token so a leaked bearer cannot be used indefinitely.
+  if (Date.now() - (session.createdAt || 0) >= SESSION_TTL_MS) {
+    sessions.delete(match[1]);
+    return null;
+  }
+  return players[session.playerId] || null;
 }
 
 async function handleGoogleSetup(req, res) {
@@ -696,7 +747,7 @@ async function handleAuthStart(provider, url, res) {
   try {
     config = providerConfig(provider);
   } catch (error) {
-    deviceAuth.set(deviceId, { status: "failed", provider, error: error.message });
+    deviceAuth.set(deviceId, { status: "failed", provider, error: error.message, at: Date.now() });
     if (provider === "google") {
       html(res, 500, googleSetupPage(error.message));
       return;
@@ -708,7 +759,7 @@ async function handleAuthStart(provider, url, res) {
 
   const state = createLoginState(provider, deviceId);
   pendingStates.set(state, { provider, deviceId, createdAt: Date.now() });
-  deviceAuth.set(deviceId, { status: "pending", provider });
+  deviceAuth.set(deviceId, { status: "pending", provider, at: Date.now() });
 
   const authUrl = new URL(config.authorizeUrl);
   authUrl.searchParams.set("client_id", config.clientId);
@@ -756,16 +807,18 @@ async function handleAuthCallback(provider, url, res) {
     await savePlayers();
 
     const sessionToken = newToken();
-    sessions.set(sessionToken, playerId);
+    sessions.set(sessionToken, { playerId, createdAt: Date.now() });
     deviceAuth.set(pending.deviceId, {
       status: "authorized",
       session_token: sessionToken,
       player,
+      at: Date.now(),
     });
+    sweepExpiredAuth(); // opportunistic prune of expired sessions + stale device-auth
 
     html(res, 200, successPage(player.display_name));
   } catch (error) {
-    deviceAuth.set(pending.deviceId, { status: "failed", error: error.message });
+    deviceAuth.set(pending.deviceId, { status: "failed", error: error.message, at: Date.now() });
     html(res, 500, `<h1>Login failed</h1><p>${String(error.message)}</p>`);
   }
 }
@@ -1087,8 +1140,8 @@ async function route(req, res) {
       json(res, 400, { error: "invalid JSON body" });
       return;
     }
-    player.progress = body.progress || {};
-    player.selected_avatar_url = body.progress?.selected_avatar_url || player.avatar_url || "";
+    player.progress = sanitizeProgress(body.progress);
+    player.selected_avatar_url = player.progress.selected_avatar_url || player.avatar_url || "";
     player.updated_at = new Date().toISOString();
     await savePlayers();
     json(res, 200, { ok: true, player });
